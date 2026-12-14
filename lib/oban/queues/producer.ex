@@ -18,7 +18,8 @@ defmodule Oban.Queues.Producer do
     :dispatch_timer,
     :refresh_timer,
     dispatch_cooldown: 5,
-    running: %{}
+    running: %{},
+    reporting: MapSet.new()
   ]
 
   @spec start_link([Keyword.t()]) :: GenServer.on_start()
@@ -69,9 +70,13 @@ defmodule Oban.Queues.Producer do
   @impl GenServer
   def handle_info({ref, _val}, %State{} = state) when is_reference(ref) do
     state =
-      state
-      |> release_ref(ref)
-      |> schedule_dispatch()
+      if MapSet.member?(state.reporting, ref) do
+        release_reporting_ref(state, ref)
+      else
+        state
+        |> release_ref(ref)
+        |> schedule_dispatch()
+      end
 
     {:noreply, state}
   end
@@ -106,25 +111,33 @@ defmodule Oban.Queues.Producer do
           %{exec | kind: {:EXIT, pid}, error: reason, state: :failure}
       end
 
-    Task.Supervisor.async_nolink(state.foreman, fn ->
-      exec =
-        exec
-        |> Executor.normalize_state()
-        |> Executor.record_finished()
-        |> Executor.cancel_timeout()
+    task =
+      Task.Supervisor.async_nolink(state.foreman, fn ->
+        exec =
+          exec
+          |> Executor.normalize_state()
+          |> Executor.record_finished()
+          |> Executor.cancel_timeout()
 
-      Backoff.with_retry(fn -> Executor.report_finished(exec) end)
-    end)
+        Backoff.with_retry(fn -> Executor.report_finished(exec) end)
+      end)
 
     state =
-      state
+      %{state | reporting: MapSet.put(state.reporting, task.ref)}
       |> release_ref(ref)
       |> schedule_dispatch()
 
     {:noreply, state}
   end
 
-  def handle_info({:DOWN, _ref, :process, _pid, _reason}, %State{} = state) do
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %State{} = state) do
+    state =
+      if MapSet.member?(state.reporting, ref) do
+        release_reporting_ref(state, ref)
+      else
+        state
+      end
+
     {:noreply, state}
   end
 
@@ -216,7 +229,9 @@ defmodule Oban.Queues.Producer do
   def handle_call(:shutdown, {from, _tag}, %State{} = state) do
     meta = Engine.shutdown(state.conf, state.meta)
 
-    if map_size(state.running) == 0, do: send(from, {:drained, meta.queue})
+    if map_size(state.running) == 0 and MapSet.size(state.reporting) == 0 do
+      send(from, {:drained, meta.queue})
+    end
 
     {:reply, :ok, %{state | meta: meta, watchman: from}}
   end
@@ -273,10 +288,22 @@ defmodule Oban.Queues.Producer do
 
     running = Map.delete(state.running, ref)
 
-    if state.watchman && map_size(running) == 0 do
+    if state.watchman && map_size(running) == 0 && MapSet.size(state.reporting) == 0 do
       send(state.watchman, {:drained, state.meta.queue})
     end
 
     %{state | running: running}
+  end
+
+  defp release_reporting_ref(%State{} = state, ref) do
+    Process.demonitor(ref, [:flush])
+
+    reporting = MapSet.delete(state.reporting, ref)
+
+    if state.watchman && map_size(state.running) == 0 && MapSet.size(reporting) == 0 do
+      send(state.watchman, {:drained, state.meta.queue})
+    end
+
+    %{state | reporting: reporting}
   end
 end
