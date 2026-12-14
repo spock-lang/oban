@@ -130,15 +130,31 @@ defmodule Oban.Cron.Expression do
   end
 
   def next_at(expr, time) when is_struct(time, DateTime) do
-    time =
+    target =
       time
       |> DateTime.add(1, :minute)
       |> DateTime.truncate(:second)
       |> Map.put(:second, 0)
 
-    times = run_times(expr, match_at(expr, time, :next))
+    if dst_transition_near?(target) do
+      case window_candidates(expr, target, :next) do
+        [dt | _] -> dt
+        [] -> find_outside_window(expr, target, :next)
+      end
+    else
+      matched = match_at(expr, target, :next)
+      times = run_times(expr, matched)
+      first = List.first(times)
 
-    Enum.find(times, &(not DateTime.before?(&1, time))) || next_at(expr, List.last(times))
+      if dst_transition_near?(first) do
+        case window_candidates(expr, first, :next, target) do
+          [dt | _] -> dt
+          [] -> find_outside_window(expr, first, :next)
+        end
+      else
+        Enum.find(times, &(not DateTime.before?(&1, target))) || next_at(expr, target)
+      end
+    end
   end
 
   defp match_at(expr, time, dir) do
@@ -261,16 +277,98 @@ defmodule Oban.Cron.Expression do
   end
 
   def last_at(expr, time) when is_struct(time, DateTime) do
-    time =
+    target =
       time
       |> DateTime.add(-1, :minute)
       |> DateTime.truncate(:second)
       |> Map.put(:second, 0)
 
-    expr
-    |> run_times(match_at(expr, time, :last))
-    |> Enum.reverse()
-    |> Enum.find(&(not DateTime.after?(&1, time)))
+    if dst_transition_near?(target) do
+      case window_candidates(expr, target, :last) do
+        [dt | _] -> dt
+        [] -> find_outside_window(expr, target, :last)
+      end
+    else
+      matched = match_at(expr, target, :last)
+      times = run_times(expr, matched)
+      last = List.last(times)
+
+      if dst_transition_near?(last) do
+        case window_candidates(expr, last, :last, target) do
+          [dt | _] -> dt
+          [] -> find_outside_window(expr, last, :last)
+        end
+      else
+        times
+        |> Enum.reverse()
+        |> Enum.find(&(not DateTime.after?(&1, target)))
+      end
+    end
+  end
+
+  defp dst_transition_near?(%DateTime{time_zone: "Etc/UTC"}), do: false
+
+  defp dst_transition_near?(%DateTime{} = dt) do
+    before_dt = DateTime.add(dt, -2, :hour)
+    after_dt = DateTime.add(dt, 2, :hour)
+
+    before_dt.utc_offset + before_dt.std_offset != after_dt.utc_offset + after_dt.std_offset
+  end
+
+  defp window_candidates(expr, center, dir, bound \\ nil) do
+    bound = bound || center
+    tz = center.time_zone
+    start_wall = center |> DateTime.add(-3, :hour) |> DateTime.to_naive()
+    end_wall = center |> DateTime.add(3, :hour) |> DateTime.to_naive()
+
+    candidates =
+      collect_window_matches(expr, start_wall, end_wall, tz, [])
+      |> Enum.filter(fn dt ->
+        case dir do
+          :next -> not DateTime.before?(dt, bound)
+          :last -> not DateTime.after?(dt, bound)
+        end
+      end)
+
+    case dir do
+      :next -> Enum.sort(candidates, {:asc, DateTime})
+      :last -> Enum.sort(candidates, {:desc, DateTime})
+    end
+  end
+
+  defp collect_window_matches(expr, wall, end_wall, tz, acc) do
+    matched = match_at(expr, wall, :next)
+
+    if NaiveDateTime.compare(matched, end_wall) == :gt do
+      acc
+    else
+      times = run_times_for_naive(expr, matched, tz)
+      next_wall = NaiveDateTime.add(matched, 1, :minute)
+      collect_window_matches(expr, next_wall, end_wall, tz, times ++ acc)
+    end
+  end
+
+  defp find_outside_window(expr, center, :next) do
+    after_window = DateTime.add(center, 2, :hour)
+    next_at(expr, after_window)
+  end
+
+  defp find_outside_window(expr, center, :last) do
+    before_window = DateTime.add(center, -2, :hour)
+    last_at(expr, before_window)
+  end
+
+  defp run_times_for_naive(expr, naive, tz) do
+    date = NaiveDateTime.to_date(naive)
+    time = NaiveDateTime.to_time(naive)
+    fixed_hour? = MapSet.size(expr.hours) < 24
+
+    case DateTime.new(date, time, tz) do
+      {:ok, datetime} -> [datetime]
+      {:gap, _just_before, just_after} -> [just_after]
+      {:ambiguous, first, _second} when fixed_hour? -> [first]
+      {:ambiguous, first, second} -> [first, second]
+    end
   end
 
   defp run_times(expr, wall_time) do
