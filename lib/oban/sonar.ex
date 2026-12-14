@@ -125,6 +125,8 @@ defmodule Oban.Sonar do
   # Helpers
 
   defp schedule_ping(state) do
+    if is_reference(state.timer), do: Process.cancel_timer(state.timer)
+
     timer = Process.send_after(self(), :ping, Backoff.jitter(state.interval))
 
     %{state | timer: timer}

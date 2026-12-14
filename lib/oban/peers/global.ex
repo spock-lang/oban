@@ -122,7 +122,9 @@ defmodule Oban.Peers.Global do
 
   # Helpers
 
-  defp schedule_election(%State{interval: interval} = state) do
+  defp schedule_election(%State{interval: interval, timer: timer} = state) do
+    if is_reference(timer), do: Process.cancel_timer(timer)
+
     time = Backoff.jitter(interval, mode: :dec)
 
     %{state | timer: Process.send_after(self(), :election, time)}
