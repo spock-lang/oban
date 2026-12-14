@@ -136,9 +136,20 @@ defmodule Oban.Queues.Producer do
 
   def handle_info({:notification, :signal, payload}, %State{} = state) do
     queue = state.meta.queue
+    shutting_down? = is_pid(state.watchman)
 
     meta =
       case payload do
+        %{"action" => "pkill", "job_id" => jid} ->
+          for {_ref, {pid, exec}} <- state.running, exec.job.id == jid do
+            Task.Supervisor.terminate_child(state.foreman, pid)
+          end
+
+          state.meta
+
+        _ when shutting_down? ->
+          state.meta
+
         %{"action" => "pause", "queue" => "*"} ->
           Engine.put_meta(state.conf, state.meta, :paused, true)
 
@@ -157,13 +168,6 @@ defmodule Oban.Queues.Producer do
           |> Enum.reduce(state.meta, fn {key, val}, meta ->
             Engine.put_meta(state.conf, meta, String.to_existing_atom(key), val)
           end)
-
-        %{"action" => "pkill", "job_id" => jid} ->
-          for {_ref, {pid, exec}} <- state.running, exec.job.id == jid do
-            Task.Supervisor.terminate_child(state.foreman, pid)
-          end
-
-          state.meta
 
         _ ->
           state.meta
@@ -222,6 +226,8 @@ defmodule Oban.Queues.Producer do
   end
 
   # Dispatching
+
+  defp schedule_dispatch(%State{watchman: watchman} = state) when is_pid(watchman), do: state
 
   defp schedule_dispatch(%State{} = state) do
     if is_reference(state.dispatch_timer) do
